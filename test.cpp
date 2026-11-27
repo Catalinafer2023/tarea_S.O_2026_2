@@ -3,6 +3,9 @@
 #include <vector>
 #include <mutex>
 #include <condition_variable>
+#include <atomic>
+#include <cstdint>
+#include <thread>
 
 using namespace std;
 
@@ -124,6 +127,62 @@ private:
 };
 
 
+class ControlAtomicoRW : public ControlRW {
+  public:
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+
+    ControlAtomicoRW() : estado(0) {}
+
+    void entrar_lectura() override {
+      std::uint64_t esperado = estado.load();
+      while (true) {
+        std::uint64_t esc_act = (esperado >> SHIFT_ESC_ACT) & 1ULL;
+        std::uint64_t esc_esp = (esperado >> SHIFT_ESC_ESP) & MASK_16;
+        if (esc_act != 0ULL || esc_esp != 0ULL) {
+          std::this_thread::yield();
+          esperado = estado.load();
+          continue;
+        }
+        std::uint64_t nuevo = esperado + 1ULL;
+        if (estado.compare_exchange_weak(esperado, nuevo)) {
+          return;
+        }
+      }
+    }
+
+    void salir_lectura() override {
+      estado.fetch_sub(1ULL);
+    }
+
+    void entrar_escritura() override {
+      estado.fetch_add(1ULL << SHIFT_ESC_ESP);
+      std::uint64_t esperado = estado.load();
+      while (true) {
+        std::uint64_t lec_act = esperado & MASK_16;
+        std::uint64_t esc_act = (esperado >> SHIFT_ESC_ACT) & 1ULL;
+        if (lec_act != 0ULL || esc_act != 0ULL) {
+          std::this_thread::yield();
+          esperado = estado.load();
+          continue;
+        }
+        std::uint64_t nuevo = (esperado - (1ULL << SHIFT_ESC_ESP)) | (1ULL << SHIFT_ESC_ACT);
+        if (estado.compare_exchange_weak(esperado, nuevo)) {
+          return;
+        }
+      }
+    }
+
+    void salir_escritura() override {
+      estado.fetch_sub(1ULL << SHIFT_ESC_ACT);
+    }
+
+  private:
+    static constexpr std::uint64_t MASK_16       = 0xFFFFULL;
+    static constexpr unsigned int  SHIFT_ESC_ACT = 16;
+    static constexpr unsigned int  SHIFT_ESC_ESP = 17;
+
+    std::atomic<std::uint64_t> estado;
+};
 
 
 
