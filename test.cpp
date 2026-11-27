@@ -33,7 +33,9 @@ enum class Politica { Lectores, Escritores, Fifo };
 
 class MonitorRW : public ControlRW {
 public:
-    explicit MonitorRW(Politica p);
+    explicit MonitorRW(Politica p) {
+      this->politica = p;
+    };
     void entrar_lectura() override {
       std::unique_lock<std::mutex> lk(m);
 
@@ -184,7 +186,9 @@ class ControlAtomicoRW : public ControlRW {
     std::atomic<std::uint64_t> estado;
 };
 
-
+void simularOperaciones(Politica p, int L, int E, int K, int dur_lec, int dur_esc) {
+  
+}
 
 int main(int argc, char *argv[]) {
   /*
@@ -201,12 +205,42 @@ int main(int argc, char *argv[]) {
   K : Operaciones por Hebra >= 1
 
   */
-  
-  if(argc == 8 || argc == 9) {
-    cout << "yay\n";
-  } else {
-    cout << "Modo de uso: ./archivo <modo> <politica> <L> <E> <K> <dur_lec_us> <dur_esc_us> [notraza]\n";
-  }
+  if(argc >= 8) {
+    string argModo = argv[1];
+    string argPolitica = argv[2];
+    int argLectores = stoi(argv[3]);
+    int argEscritores = stoi(argv[4]);
+    int argOpPorHebra = stoi(argv[5]);
+    int argDurLec = stoi(argv[6]);
+    int argDurEsc = stoi(argv[7]);
 
+    if(argLectores < 1 || argEscritores < 1) {
+      cout << "La cantidad de lectores y escritores debe ser al menos 1\n";
+      return 1;
+    } if(argLectores + argEscritores > 1000) {
+      cout << "No puede haber más de 1000 escritores y lectores en total\n";
+      return 1;
+    } if(argOpPorHebra < 1) {
+      cout << "Debe haber al menos una operación por hebra\n";
+      return 1;
+    }
+
+    if(argModo.compare("cond") == 0) {
+      if(argPolitica.compare("lectores") == 0) {
+        simularOperaciones(Politica::Lectores, argLectores, argEscritores, argOpPorHebra, argDurLec, argDurEsc);
+      } else if(argPolitica.compare("escritores") == 0) {
+        simularOperaciones(Politica::Escritores, argLectores, argEscritores, argOpPorHebra, argDurLec, argDurEsc);
+      } else if (argPolitica.compare("fifo") == 0) {
+        simularOperaciones(Politica::Fifo, argLectores, argEscritores, argOpPorHebra, argDurLec, argDurEsc);
+        
+      } else {cout << "Politicas: <lectores>, <escritores>, <fifo>";}
+    }
+    else if (argModo.compare("atomic") == 0) {
+      cout << "Modo: atomic\n";
+    }
+    else {cout << "Modos: <cond>, <atomic>";}
+  }
+  else {cout << "./rw <modo> <politica> <L> <E> <K> <dur_lec_us> <dur_esc_us> [notraza]\n";}
+  
   return 0;
 }
