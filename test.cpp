@@ -10,6 +10,7 @@
 using namespace std;
 
 std::vector<std::thread> hebrasCreadas;
+thread_local int id_hebra = 0;
 
 class ControlRW {
 public:
@@ -30,31 +31,53 @@ struct AnotacionTraza {
   long turno;
 };
 
+struct Registro {
+  long version = 0;
+  long double_version = 0;
+};
+
 enum class Politica { Lectores, Escritores, Fifo };
+
+void imprimirAnotacion(AnotacionTraza anotacion) {
+  cout << "[" << anotacion.hebra <<  "] ";
+  if(anotacion.tipo == Tipo::Lectora) cout << "Lectora: ";
+  else cout << "Escritora: ";
+  if (anotacion.accion == Accion::Pide) cout << "pide \n";
+  else if(anotacion.accion == Accion::Entra) cout << "entra\n";
+  else cout << "sale\n";
+}
 
 class MonitorRW : public ControlRW {
 public:
     explicit MonitorRW(Politica p) {
       this->politica = p;
     };
-    //TODO : Implementar .turno para cuando se implemente FIFO. Implementar .hebra correctamente con global thread_local
-    // Implementar modo LECTORES y FIFO
+    //TODO : Implementar .turno para cuando se implemente FIFO.
+    // Implementar modo FIFO
     void entrar_lectura() override {
       std::unique_lock<std::mutex> lk(m);
 
       AnotacionTraza t_Pide;
-      t_Pide.hebra = 0; t_Pide.tipo = Tipo::Lectora; t_Pide.accion = Accion::Pide; t_Pide.turno = -1;
+      t_Pide.hebra = id_hebra; t_Pide.tipo = Tipo::Lectora; t_Pide.accion = Accion::Pide; t_Pide.turno = -1;
       traza.push_back(t_Pide);
+      imprimirAnotacion(t_Pide);
 
+      ++lectoresEsperando;
       cvLectores.wait(lk, [&] {
-        //Se espera a que nadie este escribiendo, y que no haya escritores esperando
-        return !escribiendo && escritoresEsperando == 0;
+        //Lectores: Se espera a que no haya escritores activos
+        if(politica == Politica::Lectores) {
+          return !escribiendo;
+        }
+        //Escritores: Se espera a que nadie este escribiendo, y además que no haya escritores esperando
+        else /* if (politica == Politica::Escritores) */ return !escribiendo && escritoresEsperando == 0;
       });
+      --lectoresEsperando;
       ++lectores;
       
       AnotacionTraza t_Entra;
-      t_Entra.hebra = 0; t_Entra.tipo = Tipo::Lectora; t_Entra.accion = Accion::Entra; t_Entra.turno = -1;
+      t_Entra.hebra = id_hebra; t_Entra.tipo = Tipo::Lectora; t_Entra.accion = Accion::Entra; t_Entra.turno = -1;
       traza.push_back(t_Entra);
+      imprimirAnotacion(t_Entra);
     }
     void salir_lectura() override {
       std::lock_guard<std::mutex> lk(m);
@@ -62,15 +85,17 @@ public:
           cvEscritores.notify_one();
       
       AnotacionTraza t_Sale;
-      t_Sale.hebra = 0; t_Sale.tipo = Tipo::Lectora; t_Sale.accion = Accion::Sale; t_Sale.turno = -1;
+      t_Sale.hebra = id_hebra; t_Sale.tipo = Tipo::Lectora; t_Sale.accion = Accion::Sale; t_Sale.turno = -1;
       traza.push_back(t_Sale);
+      imprimirAnotacion(t_Sale);
     }
     void entrar_escritura() override {
       std::unique_lock<std::mutex> lk(m);
 
       AnotacionTraza t_Pide;
-      t_Pide.hebra = 0; t_Pide.tipo = Tipo::Escritora; t_Pide.accion = Accion::Pide; t_Pide.turno = -1;
+      t_Pide.hebra = id_hebra; t_Pide.tipo = Tipo::Escritora; t_Pide.accion = Accion::Pide; t_Pide.turno = -1;
       traza.push_back(t_Pide);
+      imprimirAnotacion(t_Pide);
 
       ++escritoresEsperando;
       cvEscritores.wait(lk, [&] {
@@ -81,21 +106,32 @@ public:
       escribiendo = true;
 
       AnotacionTraza t_Entra;
-      t_Entra.hebra = 0; t_Entra.tipo = Tipo::Escritora; t_Entra.accion = Accion::Entra; t_Entra.turno = -1;
+      t_Entra.hebra = id_hebra; t_Entra.tipo = Tipo::Escritora; t_Entra.accion = Accion::Entra; t_Entra.turno = -1;
       traza.push_back(t_Entra);
+      imprimirAnotacion(t_Entra);
     }
     void salir_escritura() override {
       std::lock_guard<std::mutex> lk(m);
       escribiendo = false;
-      // Si hay escritores esperando, se le cede el paso a uno solo de ellos. De lo contrario se le avisa a todos los lectores
-      if (escritoresEsperando > 0)
-          cvEscritores.notify_one();
-      else
+      // Lectores: Al terminar un escritor, todos los lectores esperando tienen el paso para escribir, si no hay ningún lector esperando pasa a escribir el siguiente
+      if(politica == Politica::Lectores) {
+        if (lectoresEsperando > 0)
           cvLectores.notify_all();
-          
+        else
+          cvEscritores.notify_one();
+      }
+      // Escritores: Si hay escritores esperando, se le cede el paso a uno de ellos. De lo contrario se le avisa a todos los lectores
+      else /* if (politica == Politica::Escritores) */ {
+        if (escritoresEsperando > 0)
+            cvEscritores.notify_one();
+        else
+            cvLectores.notify_all();
+      }
+
       AnotacionTraza t_Sale;
-      t_Sale.hebra = 0; t_Sale.tipo = Tipo::Escritora; t_Sale.accion = Accion::Sale; t_Sale.turno = -1;
+      t_Sale.hebra = id_hebra; t_Sale.tipo = Tipo::Escritora; t_Sale.accion = Accion::Sale; t_Sale.turno = -1;
       traza.push_back(t_Sale);
+      imprimirAnotacion(t_Sale);
     }
     std::vector<AnotacionTraza> obtener_traza() {
       std::unique_lock<std::mutex> lk(m);
@@ -114,6 +150,7 @@ private:
   std::condition_variable cvLectores, cvEscritores, cvTraza;
   int lectores = 0;
   int escritoresEsperando = 0;
+  int lectoresEsperando = 0;
   bool escribiendo = false;
   int trazaEsperando = 0;
 };
@@ -176,33 +213,36 @@ class ControlAtomicoRW : public ControlRW {
     std::atomic<std::uint64_t> estado;
 };
 
-//TODO : Para la simulación de la lectura y la escritura, implementar struct Registro
-
 // Cada rama de lectura espera a que el monitor le de su turno, luego, lee cuantas veces diga K antes de ceder su turno
-void simularLectura(MonitorRW* rw, int K, int dur) {
+void simularLectura(MonitorRW* rw, int K, int dur, Registro* reg, int id) {
+  id_hebra = id;
   rw->entrar_lectura();
   for(int i = 0; i < K; i++) {
-    std::this_thread::sleep_for(std::chrono::microseconds(dur));
+    if(reg->double_version != 2 * reg->version) cout << "Error de lectura!\n";
   }
   rw->salir_lectura();
+  std::this_thread::sleep_for(std::chrono::microseconds(dur));
 }
 
 // Cada rama de escritura espera a que el monitor le de su turno, luego, escribe cuantas veces diga K antes de ceder su turno
-void simularEscritura(MonitorRW* rw, int K, int dur) {
+void simularEscritura(MonitorRW* rw, int K, int dur, Registro* reg, int id) {
+  id_hebra = id;
   rw->entrar_escritura();
   for(int i = 0; i < K; i++) {
-    std::this_thread::sleep_for(std::chrono::microseconds(dur));
+    reg->version++;
+    reg->double_version = 2 * reg->version;
   }
   rw->salir_escritura();
+  std::this_thread::sleep_for(std::chrono::microseconds(dur));
 }
 
 // Se crean L operaciones de lectura y E operaciones de escritura, que durarán lo que habrá ingresado el usuario
-void simularOperaciones(MonitorRW* rw, int L, int E, int K, int dur_lec, int dur_esc) {
+void simularOperaciones(MonitorRW* rw, int L, int E, int K, int dur_lec, int dur_esc, Registro* reg) {
   for(int i = 0; i < L;i++) {
-    hebrasCreadas.push_back(thread(simularLectura, rw, K, dur_lec));
+    hebrasCreadas.push_back(thread(simularLectura, rw, K, dur_lec, reg, i));
   }
   for(int i = 0; i < E;i++) {
-    hebrasCreadas.push_back(thread(simularEscritura, rw, K, dur_esc));
+    hebrasCreadas.push_back(thread(simularEscritura, rw, K, dur_esc, reg, i+L));
   }
 }
 
@@ -258,24 +298,19 @@ int main(int argc, char *argv[]) {
 
       // Se crea el monitor y se llama a simular todas las operaciones con los parámetros del usuario
       MonitorRW rw = MonitorRW(polFinal);
-      simularOperaciones(&rw, argLectores, argEscritores, argOpPorHebra, argDurLec, argDurEsc);
+      Registro reg;
+      reg.version = 0; reg.double_version = 0;
+      simularOperaciones(&rw, argLectores, argEscritores, argOpPorHebra, argDurLec, argDurEsc, &reg);
 
       // Las hebras son almacenadas en un vector para poder crear una cantidad arbitraria y poder cerrarlas correctamente
       for(auto& thread : hebrasCreadas) {
         if(thread.joinable()) thread.join();
       }
 
-      // TODO : Implementar verificar_traza(), eliminar impresión en pantalla, implementar id's de hebras
-      // Se imprime la traza en pantalla como debugging para ver que funciona correctamente
-      vector<AnotacionTraza> trazaFinal = rw.obtener_traza();
-      for(auto anotacion : trazaFinal) {
-        cout << "[" << anotacion.hebra <<  "] ";
-        if(anotacion.tipo == Tipo::Lectora) cout << "Lectora: ";
-        else cout << "Escritora: ";
-        if (anotacion.accion == Accion::Pide) cout << "pide \n";
-        else if(anotacion.accion == Accion::Entra) cout << "entra\n";
-        else cout << "sale\n";
-      }
+      // TODO : Implementar verificar_traza(), eliminar impresión en pantalla
+      // Se imprime la traza y el registro en pantalla como debugging para ver que funciona correctamente
+
+      cout << "Version: " << reg.version << " Doble: " << reg.double_version << "\n";
     }
     else if (argModo.compare("atomic") == 0) {
       cout << "Modo: atomic\n";
