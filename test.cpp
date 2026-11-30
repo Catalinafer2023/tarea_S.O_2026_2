@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <thread>
+#include <chrono>
 
 using namespace std;
 
@@ -35,6 +36,14 @@ struct Registro {
   long version = 0;
   long double_version = 0;
 };
+
+struct ContadoresAtomicos{
+  uint64_t fallos_ocupado=0;
+  uint64_t fallos_esc_esperando=0;
+  uint64_t fallos_cas=0;
+};
+
+thread_local ContadoresAtomicos contadores_hebra;
 
 enum class Politica { Lectores, Escritores, Fifo };
 
@@ -167,15 +176,23 @@ class ControlAtomicoRW : public ControlRW {
       while (true) {
         std::uint64_t esc_act = (esperado >> SHIFT_ESC_ACT) & 1ULL;
         std::uint64_t esc_esp = (esperado >> SHIFT_ESC_ESP) & MASK_16;
-        if (esc_act != 0ULL || esc_esp != 0ULL) {
+        if (esc_act != 0ULL) {
+          contadores_hebra.fallos_ocupado++;
           std::this_thread::yield();
           esperado = estado.load();
           continue;
         }
+
+      if(esc_esp != 0ULL){
+        contadores_hebra.fallos_esc_esperando++;
+        std::this_thread::yield();
+        esperado=estado.load();
+      }
         std::uint64_t nuevo = esperado + 1ULL;
         if (estado.compare_exchange_weak(esperado, nuevo)) {
           return;
         }
+        contadores_hebra.fallos_cas++;
       }
     }
 
@@ -190,6 +207,7 @@ class ControlAtomicoRW : public ControlRW {
         std::uint64_t lec_act = esperado & MASK_16;
         std::uint64_t esc_act = (esperado >> SHIFT_ESC_ACT) & 1ULL;
         if (lec_act != 0ULL || esc_act != 0ULL) {
+          contadores_hebra.fallos_ocupado++;
           std::this_thread::yield();
           esperado = estado.load();
           continue;
@@ -198,11 +216,24 @@ class ControlAtomicoRW : public ControlRW {
         if (estado.compare_exchange_weak(esperado, nuevo)) {
           return;
         }
+        contadores_hebra.fallos_cas++;
       }
     }
 
     void salir_escritura() override {
       estado.fetch_sub(1ULL << SHIFT_ESC_ACT);
+    }
+
+    void acumular_estadistica_hebras(){
+      std::lock_guard<std::mutex> lk(mtx_stats);
+      totales.fallos_ocupado += contadores_hebra.fallos_ocupado;
+      totales.fallos_esc_esperando += contadores_hebra.fallos_esc_esperando;
+      totales.fallos_cas += contadores_hebra.fallos_cas;
+      contadores_hebra = ContadoresAtomicos{};
+    }
+
+    ContadoresAtomicos obtener_estadisticas(){
+      return totales;
     }
 
   private:
@@ -211,6 +242,8 @@ class ControlAtomicoRW : public ControlRW {
     static constexpr unsigned int  SHIFT_ESC_ESP = 17;
 
     std::atomic<std::uint64_t> estado;
+    std::mutex mtx_stats;
+    ContadoresAtomicos totales;
 };
 
 // Cada rama de lectura espera a que el monitor le de su turno, luego, lee cuantas veces diga K antes de ceder su turno
@@ -245,6 +278,29 @@ void simularOperaciones(MonitorRW* rw, int L, int E, int K, int dur_lec, int dur
     hebrasCreadas.push_back(thread(simularEscritura, rw, K, dur_esc, reg, i+L));
   }
 }
+
+void correrLecturaAtomica(ControlAtomicoRW* rw, int K, int dur, Registro* reg, int id){
+  id_hebra = id;
+  for(int i=0; i<K; i++){
+    rw->entrar_lectura();
+    if(reg->double_version != 2 * reg->version) cout << "Error de lectura!\n";
+    if(dur > 0) std::this_thread::sleep_for(std::chrono::microseconds(dur));
+    rw->salir_lectura();
+  }
+  rw->acumular_estadistica_hebras();
+};
+
+void correrEscrituraAtomica(ControlAtomicoRW* rw, int K, int dur, Registro* reg, int id){
+  id_hebra = id;
+  for(int i=0; i<K; i++){
+    rw->entrar_escritura();
+    reg->version++;
+    reg->double_version = 2 * reg->version;
+    if(dur > 0) std::this_thread::sleep_for(std::chrono::microseconds(dur));
+    rw->salir_escritura();
+  }
+  rw->acumular_estadistica_hebras();
+};
 
 int main(int argc, char *argv[]) {
   /*
@@ -313,6 +369,26 @@ int main(int argc, char *argv[]) {
       cout << "Version: " << reg.version << " Doble: " << reg.double_version << "\n";
     }
     else if (argModo.compare("atomic") == 0) {
+      if(argPolitica.compare("escritores")!=0){
+        cout << "Modo atomic solo soporta politica de escritores\n";
+        return 1;
+      }
+      ControlAtomicoRW rw;
+      Registro reg;
+      reg.version = 0;
+      reg.double_version = 0;
+
+      for(int i=0; i<argLectores; i++){
+        hebrasCreadas.push_back(thread(correrLecturaAtomica, &rw, argOpPorHebra, argDurLec, &reg, i));
+      }
+      for(int i=0; i<argEscritores; i++){
+        hebrasCreadas.push_back(thread(correrEscrituraAtomica, &rw, argOpPorHebra, argDurEsc, &reg, i+argLectores));
+      }
+      for(auto& thread : hebrasCreadas) {
+        if(thread.joinable()) thread.join();
+      }
+
+      ContadoresAtomicos totales = rw.obtener_estadisticas();
       cout << "Modo: atomic\n";
     }
     else {cout << "Modos: <cond>, <atomic>";}
