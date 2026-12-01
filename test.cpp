@@ -59,6 +59,17 @@ void imprimirAnotacion(AnotacionTraza anotacion) {
   cout << "con turno " << turnoPropio << "\n";
 }
 
+void verificar_traza(vector<AnotacionTraza> anotaciones, Politica politica) {
+  int lectoresPeticiones = 0;
+  int escritoresPeticiones = 0;
+  for(AnotacionTraza anotacion : anotaciones) {
+    if(anotacion.tipo == Tipo::Lectora && anotacion.accion == Accion::Pide) lectoresPeticiones++;
+    else if (anotacion.tipo == Tipo::Escritora && anotacion.accion == Accion::Pide) escritoresPeticiones++;
+  }
+  cout << "Total de lecturas: " << lectoresPeticiones << "\n";
+  cout << "Total de escrituras: " << escritoresPeticiones << "\n";
+}
+
 class MonitorRW : public ControlRW {
 public:
     explicit MonitorRW(Politica p) {
@@ -177,13 +188,12 @@ public:
       imprimirAnotacion(t_Sale);
     }
     std::vector<AnotacionTraza> obtener_traza() {
-      std::unique_lock<std::mutex> lk(m);
-      ++trazaEsperando;
-      cvTraza.wait(lk, [&] {
-        return !escribiendo && lectores == 0;
-      });
-      --trazaEsperando;
-      return traza;
+      std::lock_guard<std::mutex> lk(m);
+      vector<AnotacionTraza> copiaTraza;
+      for(int i = 0; i < traza.size();i++) {
+        copiaTraza.push_back(traza[i]);
+      }
+      return copiaTraza;
     }
 private:
   Politica politica;
@@ -397,11 +407,12 @@ int main(int argc, char *argv[]) {
       for(auto& thread : hebrasCreadas) {
         if(thread.joinable()) thread.join();
       }
+      
+      verificar_traza(rw.obtener_traza(), polFinal);
 
-      // TODO : Implementar verificar_traza(), eliminar impresión en pantalla
       // Se imprime la traza y el registro en pantalla como debugging para ver que funciona correctamente
-
       cout << "Version: " << reg.version << " Doble: " << reg.double_version << "\n";
+
     }
     else if (argModo.compare("atomic") == 0) {
       if(argPolitica.compare("escritores")!=0){
