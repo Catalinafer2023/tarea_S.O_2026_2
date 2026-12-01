@@ -7,11 +7,13 @@
 #include <cstdint>
 #include <thread>
 #include <chrono>
+#include <queue>
 
 using namespace std;
 
 std::vector<std::thread> hebrasCreadas;
 thread_local int id_hebra = 0;
+thread_local int turnoPropio = -1;
 
 class ControlRW {
 public:
@@ -51,9 +53,10 @@ void imprimirAnotacion(AnotacionTraza anotacion) {
   cout << "[" << anotacion.hebra <<  "] ";
   if(anotacion.tipo == Tipo::Lectora) cout << "Lectora: ";
   else cout << "Escritora: ";
-  if (anotacion.accion == Accion::Pide) cout << "pide \n";
-  else if(anotacion.accion == Accion::Entra) cout << "entra\n";
-  else cout << "sale\n";
+  if (anotacion.accion == Accion::Pide) cout << "pide ";
+  else if(anotacion.accion == Accion::Entra) cout << "entra ";
+  else cout << "sale ";
+  cout << "con turno " << turnoPropio << "\n";
 }
 
 class MonitorRW : public ControlRW {
@@ -61,13 +64,16 @@ public:
     explicit MonitorRW(Politica p) {
       this->politica = p;
     };
-    //TODO : Implementar .turno para cuando se implemente FIFO.
-    // Implementar modo FIFO
     void entrar_lectura() override {
       std::unique_lock<std::mutex> lk(m);
 
+      if(politica == Politica::Fifo) {
+        turnoPropio = ++turnoTotal;
+        turnoSiguiente.push(0);
+      }
+
       AnotacionTraza t_Pide;
-      t_Pide.hebra = id_hebra; t_Pide.tipo = Tipo::Lectora; t_Pide.accion = Accion::Pide; t_Pide.turno = -1;
+      t_Pide.hebra = id_hebra; t_Pide.tipo = Tipo::Lectora; t_Pide.accion = Accion::Pide; t_Pide.turno = turnoPropio;
       traza.push_back(t_Pide);
       imprimirAnotacion(t_Pide);
 
@@ -78,38 +84,56 @@ public:
           return !escribiendo;
         }
         //Escritores: Se espera a que nadie este escribiendo, y además que no haya escritores esperando
-        else /* if (politica == Politica::Escritores) */ return !escribiendo && escritoresEsperando == 0;
+        else if (politica == Politica::Escritores) return !escribiendo && escritoresEsperando == 0;
+        //FIFO: Se espera a que el turno actual se avance hasta llegar al propio
+        else return turnoPropio == turnoActual;
       });
       --lectoresEsperando;
       ++lectores;
       
       AnotacionTraza t_Entra;
-      t_Entra.hebra = id_hebra; t_Entra.tipo = Tipo::Lectora; t_Entra.accion = Accion::Entra; t_Entra.turno = -1;
+      t_Entra.hebra = id_hebra; t_Entra.tipo = Tipo::Lectora; t_Entra.accion = Accion::Entra; t_Entra.turno = turnoPropio;
       traza.push_back(t_Entra);
       imprimirAnotacion(t_Entra);
     }
     void salir_lectura() override {
       std::lock_guard<std::mutex> lk(m);
-      if (--lectores == 0)
+      if(politica == Politica::Fifo) {
+        turnoActual++;
+        turnoSiguiente.pop();
+        if(turnoSiguiente.front() == 0) {
+          cvLectores.notify_all();
+        } else if (turnoSiguiente.front() == 1) {
+          cvEscritores.notify_all();
+        }
+      }
+      else if (--lectores == 0)
           cvEscritores.notify_one();
       
       AnotacionTraza t_Sale;
-      t_Sale.hebra = id_hebra; t_Sale.tipo = Tipo::Lectora; t_Sale.accion = Accion::Sale; t_Sale.turno = -1;
+      t_Sale.hebra = id_hebra; t_Sale.tipo = Tipo::Lectora; t_Sale.accion = Accion::Sale; t_Sale.turno = turnoPropio;
       traza.push_back(t_Sale);
       imprimirAnotacion(t_Sale);
     }
     void entrar_escritura() override {
       std::unique_lock<std::mutex> lk(m);
 
+      if(politica == Politica::Fifo) {
+        turnoPropio = ++turnoTotal;
+        turnoSiguiente.push(1);
+      }
+
       AnotacionTraza t_Pide;
-      t_Pide.hebra = id_hebra; t_Pide.tipo = Tipo::Escritora; t_Pide.accion = Accion::Pide; t_Pide.turno = -1;
+      t_Pide.hebra = id_hebra; t_Pide.tipo = Tipo::Escritora; t_Pide.accion = Accion::Pide; t_Pide.turno = turnoPropio;
       traza.push_back(t_Pide);
       imprimirAnotacion(t_Pide);
 
       ++escritoresEsperando;
       cvEscritores.wait(lk, [&] {
-        //Se espera a que nadie este escribiendo y nadie este leyendo
-        return !escribiendo && lectores == 0;
+        //Fifo: Se espera a que sea el turno actual y además que nadie este escribiendo ni leyendo
+        if(politica == Politica::Fifo) return turnoPropio == turnoActual;
+        //Lectores y Escritores: Se espera a que nadie este escribiendo y nadie este leyendo
+        else return !escribiendo && lectores == 0;
       });
       --escritoresEsperando;
       escribiendo = true;
@@ -130,11 +154,21 @@ public:
           cvEscritores.notify_one();
       }
       // Escritores: Si hay escritores esperando, se le cede el paso a uno de ellos. De lo contrario se le avisa a todos los lectores
-      else /* if (politica == Politica::Escritores) */ {
+      else if (politica == Politica::Escritores) {
         if (escritoresEsperando > 0)
             cvEscritores.notify_one();
         else
             cvLectores.notify_all();
+      }
+      //Fifo: Se incrementa el turno actual, se quita el elemento correspondiente a la hebra actual en la lista y se avisa según el siguiente
+      else {
+        turnoActual++;
+        turnoSiguiente.pop();
+        if(turnoSiguiente.front() == 0) {
+          cvLectores.notify_all();
+        } else if (turnoSiguiente.front() == 1) {
+          cvEscritores.notify_all();
+        }
       }
 
       AnotacionTraza t_Sale;
@@ -155,8 +189,12 @@ private:
   Politica politica;
   std::mutex m;
   std::vector<AnotacionTraza> traza;
-
   std::condition_variable cvLectores, cvEscritores, cvTraza;
+
+  queue<int> turnoSiguiente;
+  int turnoTotal = -1;
+  int turnoActual = 0;
+  
   int lectores = 0;
   int escritoresEsperando = 0;
   int lectoresEsperando = 0;
