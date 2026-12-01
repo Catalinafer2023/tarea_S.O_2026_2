@@ -247,35 +247,25 @@ class ControlAtomicoRW : public ControlRW {
 };
 
 // Cada rama de lectura espera a que el monitor le de su turno, luego, lee cuantas veces diga K antes de ceder su turno
-void simularLectura(MonitorRW* rw, int K, int dur, Registro* reg, int id) {
+void correrLecturaMonitor(MonitorRW* rw, int K, int dur, Registro* reg, int id) {
   id_hebra = id;
-  rw->entrar_lectura();
   for(int i = 0; i < K; i++) {
+    rw->entrar_lectura();
     if(reg->double_version != 2 * reg->version) cout << "Error de lectura!\n";
+    rw->salir_lectura();
+    if(dur > 0) std::this_thread::sleep_for(std::chrono::microseconds(dur));
   }
-  rw->salir_lectura();
-  std::this_thread::sleep_for(std::chrono::microseconds(dur));
 }
 
 // Cada rama de escritura espera a que el monitor le de su turno, luego, escribe cuantas veces diga K antes de ceder su turno
-void simularEscritura(MonitorRW* rw, int K, int dur, Registro* reg, int id) {
+void correrEscrituraMonitor(MonitorRW* rw, int K, int dur, Registro* reg, int id) {
   id_hebra = id;
-  rw->entrar_escritura();
   for(int i = 0; i < K; i++) {
+    rw->entrar_escritura();
     reg->version++;
     reg->double_version = 2 * reg->version;
-  }
-  rw->salir_escritura();
-  std::this_thread::sleep_for(std::chrono::microseconds(dur));
-}
-
-// Se crean L operaciones de lectura y E operaciones de escritura, que durarán lo que habrá ingresado el usuario
-void simularOperaciones(MonitorRW* rw, int L, int E, int K, int dur_lec, int dur_esc, Registro* reg) {
-  for(int i = 0; i < L;i++) {
-    hebrasCreadas.push_back(thread(simularLectura, rw, K, dur_lec, reg, i));
-  }
-  for(int i = 0; i < E;i++) {
-    hebrasCreadas.push_back(thread(simularEscritura, rw, K, dur_esc, reg, i+L));
+    rw->salir_escritura();
+    if(dur > 0) std::this_thread::sleep_for(std::chrono::microseconds(dur));
   }
 }
 
@@ -284,8 +274,8 @@ void correrLecturaAtomica(ControlAtomicoRW* rw, int K, int dur, Registro* reg, i
   for(int i=0; i<K; i++){
     rw->entrar_lectura();
     if(reg->double_version != 2 * reg->version) cout << "Error de lectura!\n";
-    if(dur > 0) std::this_thread::sleep_for(std::chrono::microseconds(dur));
     rw->salir_lectura();
+    if(dur > 0) std::this_thread::sleep_for(std::chrono::microseconds(dur));
   }
   rw->acumular_estadistica_hebras();
 };
@@ -296,8 +286,8 @@ void correrEscrituraAtomica(ControlAtomicoRW* rw, int K, int dur, Registro* reg,
     rw->entrar_escritura();
     reg->version++;
     reg->double_version = 2 * reg->version;
-    if(dur > 0) std::this_thread::sleep_for(std::chrono::microseconds(dur));
     rw->salir_escritura();
+    if(dur > 0) std::this_thread::sleep_for(std::chrono::microseconds(dur));
   }
   rw->acumular_estadistica_hebras();
 };
@@ -356,7 +346,14 @@ int main(int argc, char *argv[]) {
       MonitorRW rw = MonitorRW(polFinal);
       Registro reg;
       reg.version = 0; reg.double_version = 0;
-      simularOperaciones(&rw, argLectores, argEscritores, argOpPorHebra, argDurLec, argDurEsc, &reg);
+      
+      // Se corren la cantidad de hebras especificadas por el input del usuario
+      for(int i = 0; i < argLectores;i++) {
+        hebrasCreadas.push_back(thread(correrLecturaMonitor, &rw, argOpPorHebra, argDurLec, &reg, i));
+      }
+      for(int i = 0; i < argEscritores;i++) {
+        hebrasCreadas.push_back(thread(correrEscrituraMonitor, &rw, argOpPorHebra, argDurEsc, &reg, i+argLectores));
+      }
 
       // Las hebras son almacenadas en un vector para poder crear una cantidad arbitraria y poder cerrarlas correctamente
       for(auto& thread : hebrasCreadas) {
