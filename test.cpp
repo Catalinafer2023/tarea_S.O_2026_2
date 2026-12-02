@@ -18,6 +18,8 @@ thread_local int id_hebra = 0;
 thread_local int turnoPropio = -1;
 std::atomic<int> lectoresActivos(0);
 std::atomic<int> escritoresActivos(0);
+std::atomic<int> inconsistencias(0);
+int lectoresSimultaneos = 0;
 std::vector<int> parEvidencia;
 
 class ControlRW {
@@ -140,6 +142,7 @@ bool verificar_traza(vector<AnotacionTraza> anotaciones, Politica politica) {
           return false;
         }
 
+        if(lectorasActivas > 0) lectoresSimultaneos++;
         lectorasPendientes--;
         lectorasActivas++;
       } else {
@@ -427,7 +430,7 @@ void correrLecturaMonitor(MonitorRW* rw, int K, int dur, Registro* reg, int id) 
   id_hebra = id;
   for(int i = 0; i < K; i++) {
     rw->entrar_lectura();
-    if(reg->double_version != 2 * reg->version) cout << "Error de lectura!\n";
+    if(reg->double_version != 2 * reg->version) inconsistencias++;
     rw->salir_lectura();
     if(dur > 0) std::this_thread::sleep_for(std::chrono::microseconds(dur));
   }
@@ -545,6 +548,8 @@ int main(int argc, char *argv[]) {
         }
       }
       
+      bool politica_ok = verificar_traza(trazaFinal, polFinal);
+      bool verificacion_correcto = reg.version == argEscritores * argOpPorHebra && reg.double_version == argEscritores * argOpPorHebra * 2;
       if(mostrarTraza) {
         imprimirTraza(trazaFinal);
 
@@ -555,20 +560,21 @@ int main(int argc, char *argv[]) {
         }
         else std::cout << "No se halló evidencia\n";
       }
-      bool politica_ok = verificar_traza(trazaFinal, polFinal);
-      bool verificacion_correcto = reg.version == argEscritores * argOpPorHebra && reg.double_version == argEscritores * argOpPorHebra * 2;
       
       cout << "\n----RESUMEN----\nModo: cond (Monitor)\tPolítica: ";
       if(polFinal == Politica::Lectores) cout << "Prioridad a lectores\n";
       else if(polFinal == Politica::Escritores) cout << "Prioridad a escritores\n";
       else cout << "Cola first in first out\n";
-      cout << "Lectores: " << argLectores << ", Escritores: " << argEscritores << ", con " << argOpPorHebra << " operaciones cada uno\n\n";
-      cout << "Registro: " << reg.version << " Registro doble: " << reg.double_version << "\n";
       
-      cout << "politica_ok: ";
-      if(politica_ok) cout << "SI\t"; else cout << "NO\t";
-      cout << "verificacion_correcto: ";
-      if(verificacion_correcto) cout << "SI\n"; else cout << "NO\n";
+      cout << "Lectoras simultáneas=" << lectoresSimultaneos << "    ";
+      cout << "politica_ok=";
+      if(politica_ok) cout << "SI    "; else cout << "NO    ";
+      cout << "verificacion_correcto=";
+      if(verificacion_correcto) cout << "SI    "; else cout << "NO    ";
+      cout << "Inconsistencias=" << inconsistencias << "\n\n";
+
+      cout << "Lectores: " << argLectores << ", Escritores: " << argEscritores << ", con " << argOpPorHebra << " operaciones cada uno\n";
+      cout << "Registro: " << reg.version << " Registro doble: " << reg.double_version << "\n";
     }
     else if (argModo.compare("atomic") == 0) {
       if(argPolitica.compare("escritores")!=0){
