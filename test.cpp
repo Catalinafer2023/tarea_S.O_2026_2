@@ -13,9 +13,12 @@ using namespace std;
 
 std::vector<std::thread> hebrasCreadas;
 thread_local int id_hebra = 0;
+
+//Variables globales para modo cond
 thread_local int turnoPropio = -1;
 std::atomic<int> lectoresActivos(0);
 std::atomic<int> escritoresActivos(0);
+std::vector<int> parEvidencia;
 
 class ControlRW {
 public:
@@ -60,7 +63,7 @@ void imprimirTraza(vector<AnotacionTraza> anotaciones) {
     if (anotacion.accion == Accion::Pide) cout << "pide ";
     else if(anotacion.accion == Accion::Entra) cout << "entra ";
     else cout << "sale ";
-    if(anotacion.turno != -1)  cout << "con turno " << turnoPropio;
+    if(anotacion.turno != -1)  cout << "con turno " << anotacion.turno;
     cout << "\n";
   }
 }
@@ -73,6 +76,8 @@ bool verificar_traza(vector<AnotacionTraza> anotaciones, Politica politica) {
 
   int escritorasPendientes = 0;
   int escritorasActivas = 0;
+
+  bool evidenciaEncontrada = false;
   for(int i = 0; i < anotaciones.size(); i++) {
     AnotacionTraza anotacion = anotaciones[i];
     Accion accionActual = anotacion.accion;
@@ -85,6 +90,37 @@ bool verificar_traza(vector<AnotacionTraza> anotaciones, Politica politica) {
         if(politica == Politica::Lectores && escritorasActivas == 0 && anotaciones[i+1].accion != Accion::Entra) {
           std::cout << "Error de política: Lectora no entra inmediatamente aunque no hay escritoras activas en posición " << i << "\n";
           return false;
+        }
+
+        // Evidencia ESCRITORAS
+        if(politica == Politica::Escritores && escritorasPendientes > 0 && !evidenciaEncontrada) {
+          for(int j = i+1; j < anotaciones.size(); j++) {
+            if(anotaciones[j].accion == Accion::Entra) {
+              if(anotaciones[j].tipo == Tipo::Escritora) {
+                parEvidencia.push_back(i), parEvidencia.push_back(j);
+                evidenciaEncontrada = true;
+                break;
+              }
+              else {
+                cout << "Error de política: Se ejecuta un escritor a pesar de tener lectores pendientes\n";
+                return false;
+              }
+            }
+          }
+        }
+        // Evidencia FIFO
+        else if(politica == Politica::Fifo && !evidenciaEncontrada && (lectorasPendientes || escritorasPendientes)) {
+          for(int j = i+1; j < anotaciones.size(); j++) {
+            if(anotaciones[j].accion == Accion::Entra) {
+              if(anotaciones[j].hebra == anotacion.hebra) {
+                break;
+              } else {
+                evidenciaEncontrada = true;
+                parEvidencia.push_back(i);
+                break;
+              }
+            }
+          }
         }
       } else if(accionActual == Accion::Entra) {
         if(escritorasActivas > 0) {
@@ -116,6 +152,23 @@ bool verificar_traza(vector<AnotacionTraza> anotaciones, Politica politica) {
 
       if(accionActual == Accion::Pide) {
         escritorasPendientes++;
+
+        // Evidencia LECTORES
+        if(politica == Politica::Lectores && lectorasPendientes > 0 && !evidenciaEncontrada) {
+          for(int j = i+1; j < anotaciones.size(); j++) {
+            if(anotaciones[j].accion == Accion::Entra) {
+              if(anotaciones[j].tipo == Tipo::Lectora) {
+                parEvidencia.push_back(i), parEvidencia.push_back(j);
+                evidenciaEncontrada = true;
+                break;
+              }
+              else {
+                cout << "Error de política: Se ejecuta un escritor a pesar de tener lectores pendientes\n";
+                return false;
+              }
+            }
+          }
+        }
       } else if(accionActual == Accion::Entra) {
         if(escritorasActivas > 0 || lectorasActivas > 0) {
           std::cout << "Error: Escritora se ejecuta con otras hebras activas en posición " << i << "\n";
@@ -142,6 +195,7 @@ bool verificar_traza(vector<AnotacionTraza> anotaciones, Politica politica) {
       }
     }
   }
+  if(!evidenciaEncontrada) parEvidencia.clear();
   std::cout << "Se ejecutó sin errores\n";
   return true;
 }
@@ -167,12 +221,12 @@ public:
       cvLectores.wait(lk, [&] {
         //Lectores: Se espera a que no haya escritores activos
         if(politica == Politica::Lectores) {
-          return !escribiendo && !escritoresActivos;
+          return !escribiendo && escritoresActivos == 0;
         }
         //Escritores: Se espera a que nadie este escribiendo, y además que no haya escritores esperando
-        else if (politica == Politica::Escritores) return !escribiendo && escritoresEsperando == 0 && !escritoresActivos;
+        else if (politica == Politica::Escritores) return !escribiendo && escritoresEsperando == 0 && escritoresActivos == 0;
         //FIFO: Se espera a que el turno actual se avance hasta llegar al propio
-        else return turnoPropio == turnoActual && !escritoresActivos;
+        else return turnoPropio == turnoActual && escritoresActivos == 0;
       });
       --lectoresEsperando;
       ++lectores;
@@ -214,7 +268,7 @@ public:
 
       ++escritoresEsperando;
       cvEscritores.wait(lk, [&] {
-        bool unicaHebra = !(lectoresActivos && escritoresActivos);
+        bool unicaHebra = lectoresActivos == 0 && escritoresActivos == 0;
         //Fifo: Se espera a que sea el turno actual y además que nadie este escribiendo ni leyendo
         if(politica == Politica::Fifo) return turnoPropio == turnoActual && unicaHebra;
         //Lectores y Escritores: Se espera a que nadie este escribiendo y nadie este leyendo
@@ -491,10 +545,30 @@ int main(int argc, char *argv[]) {
         }
       }
       
-      if(mostrarTraza)  imprimirTraza(trazaFinal);
+      if(mostrarTraza) {
+        imprimirTraza(trazaFinal);
+
+        if(!parEvidencia.empty()) {
+          if(polFinal == Politica::Lectores) std::cout << "Evidencia: A pesar de estar pendiente la escritora de la línea " << parEvidencia[0] << ", se ejecuta primero las lectoras que vayan llegando de " << parEvidencia[1] << " hasta que dejen de llegar lectoras\n";
+          else if(polFinal == Politica::Escritores) std::cout << "Evidencia: A pesar de estar pendiente la lectora de la línea " << parEvidencia[0] << ", se ejecuta primero las escritoras que vayan llegando de " << parEvidencia[1] << " hasta que dejen de llegar escritoras\n";
+          else std::cout << "Evidencia: A pesar de haber pedido en la línea " << parEvidencia[0] << " no se ejecuta hasta que salgan todos los que poseen turnos anteriores\n";
+        }
+        else std::cout << "No se halló evidencia\n";
+      }
       bool politica_ok = verificar_traza(trazaFinal, polFinal);
-      if(reg.version != argEscritores * argOpPorHebra || reg.double_version != argEscritores * argOpPorHebra * 2) cout << "Error en el registro\n";
+      bool verificacion_correcto = reg.version == argEscritores * argOpPorHebra && reg.double_version == argEscritores * argOpPorHebra * 2;
+      
+      cout << "\n----RESUMEN----\nModo: cond (Monitor)\tPolítica: ";
+      if(polFinal == Politica::Lectores) cout << "Prioridad a lectores\n";
+      else if(polFinal == Politica::Escritores) cout << "Prioridad a escritores\n";
+      else cout << "Cola first in first out\n";
+      cout << "Lectores: " << argLectores << ", Escritores: " << argEscritores << ", con " << argOpPorHebra << " operaciones cada uno\n\n";
       cout << "Registro: " << reg.version << " Registro doble: " << reg.double_version << "\n";
+      
+      cout << "politica_ok: ";
+      if(politica_ok) cout << "SI\t"; else cout << "NO\t";
+      cout << "verificacion_correcto: ";
+      if(verificacion_correcto) cout << "SI\n"; else cout << "NO\n";
     }
     else if (argModo.compare("atomic") == 0) {
       if(argPolitica.compare("escritores")!=0){
