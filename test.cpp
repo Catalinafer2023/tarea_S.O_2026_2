@@ -14,6 +14,8 @@ using namespace std;
 std::vector<std::thread> hebrasCreadas;
 thread_local int id_hebra = 0;
 thread_local int turnoPropio = -1;
+std::atomic<int> lectoresActivos(0);
+std::atomic<int> escritoresActivos(0);
 
 class ControlRW {
 public:
@@ -49,19 +51,6 @@ thread_local ContadoresAtomicos contadores_hebra;
 
 enum class Politica { Lectores, Escritores, Fifo };
 
-/*
-int trazasImpresas = 0;
-void imprimirAnotacion(AnotacionTraza anotacion) {
-  cout << trazasImpresas << ": [" << anotacion.hebra <<  "] "; trazasImpresas++;
-  if(anotacion.tipo == Tipo::Lectora) cout << "Lectora: ";
-  else cout << "Escritora: ";
-  if (anotacion.accion == Accion::Pide) cout << "pide ";
-  else if(anotacion.accion == Accion::Entra) cout << "entra ";
-  else cout << "sale ";
-  cout << "con turno " << turnoPropio << "\n";
-  return;
-}*/
-
 void imprimirTraza(vector<AnotacionTraza> anotaciones) {
   for(int i = 0; i < anotaciones.size(); i++) {
     AnotacionTraza anotacion = anotaciones[i];
@@ -76,7 +65,7 @@ void imprimirTraza(vector<AnotacionTraza> anotaciones) {
   }
 }
 
-void verificar_traza(vector<AnotacionTraza> anotaciones, Politica politica) {
+bool verificar_traza(vector<AnotacionTraza> anotaciones, Politica politica) {
   int turno = 0;
   
   int lectorasPendientes = 0;
@@ -95,24 +84,24 @@ void verificar_traza(vector<AnotacionTraza> anotaciones, Politica politica) {
         // POLITICA LECTORAS - Si pide sin escritora activa, inmediatemente después se ejecuta su entra
         if(politica == Politica::Lectores && escritorasActivas == 0 && anotaciones[i+1].accion != Accion::Entra) {
           std::cout << "Error de política: Lectora no entra inmediatamente aunque no hay escritoras activas en posición " << i << "\n";
-          return;
+          return false;
         }
       } else if(accionActual == Accion::Entra) {
         if(escritorasActivas > 0) {
           std::cout << "Error: Lectora se ejecuta con una escritora activa en posición " << i << "\n";
-          return;
+          return false;
         }
 
         // POLITICA ESCRITORAS - No entra con escritoras pendientes
         else if (politica == Politica::Escritores && escritorasPendientes > 0) {
           std::cout << "Error de política: Lectora se ejectuta con una escritora pendiente en posición " << i << "\n";
-          return;
+          return false;
         }
 
         // POLITICA FIFO - Se entra en el orden correcto
         else if(politica == Politica::Fifo && anotacion.turno != turno) {
           std::cout << "Error de política: Lectora se ejecuta fuera de turno en posición " << i << "\n";
-          return;
+          return false;
         }
 
         lectorasPendientes--;
@@ -130,19 +119,19 @@ void verificar_traza(vector<AnotacionTraza> anotaciones, Politica politica) {
       } else if(accionActual == Accion::Entra) {
         if(escritorasActivas > 0 || lectorasActivas > 0) {
           std::cout << "Error: Escritora se ejecuta con otras hebras activas en posición " << i << "\n";
-          return;
+          return false;
         }
 
         // POLITICA LECTORAS - No entra con lectoras pendientes
         if(politica == Politica::Lectores && lectorasPendientes > 0) {
           std::cout << "Error de política: Escritora se ejecuta con una lectora pendiente en posición " << i << "\n";
-          return;
+          return false;
         }
 
         // POLITICA FIFO - Se entra en el orden correcto
         else if(politica == Politica::Fifo && anotacion.turno != turno) {
           std::cout << "Error de política: Escritora de turno " << anotacion.turno << " se ejecuta en el turno de " << turno << "\n";
-          return;
+          return false;
         }
 
         escritorasPendientes--;
@@ -154,6 +143,7 @@ void verificar_traza(vector<AnotacionTraza> anotaciones, Politica politica) {
     }
   }
   std::cout << "Se ejecutó sin errores\n";
+  return true;
 }
 
 class MonitorRW : public ControlRW {
@@ -177,15 +167,16 @@ public:
       cvLectores.wait(lk, [&] {
         //Lectores: Se espera a que no haya escritores activos
         if(politica == Politica::Lectores) {
-          return !escribiendo;
+          return !escribiendo && !escritoresActivos;
         }
         //Escritores: Se espera a que nadie este escribiendo, y además que no haya escritores esperando
-        else if (politica == Politica::Escritores) return !escribiendo && escritoresEsperando == 0;
+        else if (politica == Politica::Escritores) return !escribiendo && escritoresEsperando == 0 && !escritoresActivos;
         //FIFO: Se espera a que el turno actual se avance hasta llegar al propio
-        else return turnoPropio == turnoActual;
+        else return turnoPropio == turnoActual && !escritoresActivos;
       });
       --lectoresEsperando;
       ++lectores;
+      lectoresActivos++;
       
       AnotacionTraza t_Entra;
       t_Entra.hebra = id_hebra; t_Entra.tipo = Tipo::Lectora; t_Entra.accion = Accion::Entra; t_Entra.turno = turnoPropio;
@@ -204,7 +195,7 @@ public:
       }
       else if (--lectores == 0)
           cvEscritores.notify_one();
-      
+      lectoresActivos--;
       AnotacionTraza t_Sale;
       t_Sale.hebra = id_hebra; t_Sale.tipo = Tipo::Lectora; t_Sale.accion = Accion::Sale; t_Sale.turno = turnoPropio;
       traza.push_back(t_Sale);
@@ -223,14 +214,16 @@ public:
 
       ++escritoresEsperando;
       cvEscritores.wait(lk, [&] {
+        bool unicaHebra = !(lectoresActivos && escritoresActivos);
         //Fifo: Se espera a que sea el turno actual y además que nadie este escribiendo ni leyendo
-        if(politica == Politica::Fifo) return turnoPropio == turnoActual;
+        if(politica == Politica::Fifo) return turnoPropio == turnoActual && unicaHebra;
         //Lectores y Escritores: Se espera a que nadie este escribiendo y nadie este leyendo
-        else if(politica == Politica::Escritores) return !escribiendo && lectores == 0;
-        else return !escribiendo && lectores == 0 && lectoresEsperando == 0;
+        else if(politica == Politica::Escritores) return !escribiendo && lectores == 0 && unicaHebra;
+        else return !escribiendo && lectores == 0 && lectoresEsperando == 0 && unicaHebra;
       });
       --escritoresEsperando;
       escribiendo = true;
+      escritoresActivos++;
 
       AnotacionTraza t_Entra;
       t_Entra.hebra = id_hebra; t_Entra.tipo = Tipo::Escritora; t_Entra.accion = Accion::Entra; t_Entra.turno = turnoPropio;
@@ -263,6 +256,7 @@ public:
           cvEscritores.notify_all();
         }
       }
+      escritoresActivos--;
 
       AnotacionTraza t_Sale;
       t_Sale.hebra = id_hebra; t_Sale.tipo = Tipo::Escritora; t_Sale.accion = Accion::Sale; t_Sale.turno = turnoPropio;
@@ -292,7 +286,6 @@ private:
   bool escribiendo = false;
   int trazaEsperando = 0;
 };
-
 
 class ControlAtomicoRW : public ControlRW {
   public:
@@ -498,8 +491,10 @@ int main(int argc, char *argv[]) {
         }
       }
       
-      if(mostrarTraza) imprimirTraza(trazaFinal);
-      verificar_traza(trazaFinal, polFinal);
+      if(mostrarTraza)  imprimirTraza(trazaFinal);
+      bool politica_ok = verificar_traza(trazaFinal, polFinal);
+      if(reg.version != argEscritores * argOpPorHebra || reg.double_version != argEscritores * argOpPorHebra * 2) cout << "Error en el registro\n";
+      cout << "Registro: " << reg.version << " Registro doble: " << reg.double_version << "\n";
     }
     else if (argModo.compare("atomic") == 0) {
       if(argPolitica.compare("escritores")!=0){
