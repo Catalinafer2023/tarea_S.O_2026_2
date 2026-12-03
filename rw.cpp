@@ -21,6 +21,10 @@ std::atomic<int> escritoresActivos(0);
 std::atomic<int> inconsistencias(0);
 int lectoresSimultaneos = 0;
 std::vector<int> parEvidencia;
+std::atomic<int> lectoresActivosAtomic(0);
+std::atomic<int> escritoresActivosAtomic(0);
+std::atomic<int> inconsistenciasAtomic(0);
+std::atomic<int> maxLectorasSimAtomic(0);
 
 class ControlRW {
 public:
@@ -366,6 +370,7 @@ class ControlAtomicoRW : public ControlRW {
         contadores_hebra.fallos_esc_esperando++;
         std::this_thread::yield();
         esperado=estado.load();
+        continue;
       }
         std::uint64_t nuevo = esperado + 1ULL;
         if (estado.compare_exchange_weak(esperado, nuevo)) {
@@ -448,13 +453,25 @@ void correrEscrituraMonitor(MonitorRW* rw, int K, int dur, Registro* reg, int id
   }
 }
 
+static void actualizadorMaxLectorasAtomic (int actuales){
+  int prev = maxLectorasSimAtomic.load(std::memory_order_relaxed);
+  while (actuales > prev && !maxLectorasSimAtomic.compare_exchange_weak(prev, actuales, std::memory_order_relaxed)) {
+  }
+}
+
 void correrLecturaAtomica(ControlAtomicoRW* rw, int K, int dur, Registro* reg, int id){
   id_hebra = id;
   for(int i=0; i<K; i++){
     rw->entrar_lectura();
-    if(reg->double_version != 2 * reg->version) cout << "Error de lectura!\n";
-    rw->salir_lectura();
+    int act_lec= lectoresActivosAtomic.fetch_add(1, std::memory_order_acq_rel) + 1;
+    actualizadorMaxLectorasAtomic(act_lec);
+    if(escritoresActivosAtomic.load(std::memory_order_acquire) != 0) 
+    inconsistenciasAtomic.fetch_add(1, std::memory_order_relaxed);
+    if(reg->double_version != 2 * reg->version)
+      inconsistenciasAtomic.fetch_add(1, std::memory_order_relaxed);
     if(dur > 0) std::this_thread::sleep_for(std::chrono::microseconds(dur));
+    lectoresActivosAtomic.fetch_sub(1, std::memory_order_acq_rel);
+    rw->salir_lectura();
   }
   rw->acumular_estadistica_hebras();
 };
@@ -463,10 +480,15 @@ void correrEscrituraAtomica(ControlAtomicoRW* rw, int K, int dur, Registro* reg,
   id_hebra = id;
   for(int i=0; i<K; i++){
     rw->entrar_escritura();
+    int act_esc = escritoresActivosAtomic.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if(act_esc != 1 || lectoresActivosAtomic.load(std::memory_order_acquire) != 0){
+      inconsistenciasAtomic.fetch_add(1, std::memory_order_relaxed);
+    }
     reg->version++;
     reg->double_version = 2 * reg->version;
-    rw->salir_escritura();
     if(dur > 0) std::this_thread::sleep_for(std::chrono::microseconds(dur));
+    escritoresActivosAtomic.fetch_sub(1, std::memory_order_acq_rel);
+    rw->salir_escritura();
   }
   rw->acumular_estadistica_hebras();
 };
@@ -581,6 +603,12 @@ int main(int argc, char *argv[]) {
         cout << "Modo atomic solo soporta politica de escritores\n";
         return 1;
       }
+
+      lectoresActivosAtomic.store(0);
+      escritoresActivosAtomic.store(0);
+      inconsistenciasAtomic.store(0);
+      maxLectorasSimAtomic.store(0);
+
       ControlAtomicoRW rw;
       Registro reg;
       reg.version = 0;
@@ -597,7 +625,20 @@ int main(int argc, char *argv[]) {
       }
 
       ContadoresAtomicos totales = rw.obtener_estadisticas();
-      cout << "Modo: atomic\n";
+      long versionesperada= static_cast<long>(argEscritores) * static_cast<long>(argOpPorHebra);
+      long dobleEsperada= 2L * versionesperada;
+      bool verificacion_correcto= (reg.version == versionesperada) && (reg.double_version == dobleEsperada) && (inconsistenciasAtomic.load() == 0);
+      cout << "\nRESUMEN\nModo: atomic\tPolítica: Prioridad a escritores\n";
+      cout << "Max lectoras simultáneas=" << maxLectorasSimAtomic.load() << "    ";
+      cout << "verificacion_correcto=" << (verificacion_correcto ? "SI    " : "NO    ");
+      cout << "Inconsistencias=" << inconsistenciasAtomic.load() << "\n\n";
+      cout << "Lectores: " << argLectores << ", Escritores: " << argEscritores
+           << ", con " << argOpPorHebra << " operaciones cada uno\n";
+      cout << "Registro: " << reg.version << " (esperado: " << versionesperada << ") "
+           << "Registro doble: " << reg.double_version << " (esperado: " << dobleEsperada << ")\n";
+      cout << "Fallos ocupado: " << totales.fallos_ocupado
+           << " | Fallos escritores esperando: " << totales.fallos_esc_esperando
+           << " | Fallos CAS: " << totales.fallos_cas << "\n";
     }
     else {cout << "Modos: <cond>, <atomic>";}
   }
